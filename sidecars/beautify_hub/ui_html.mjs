@@ -757,12 +757,19 @@ export function createSidebarHtml() {
       </div>
 
       <div class="card">
-        <h3>模型配额与重置时间</h3>
+        <h3><span>模型配额与重置时间</span> <button id="btnQuotaRefresh" type="button" class="btn" style="padding:2px 8px;font-size:11px;">↻ 刷新</button></h3>
         <div id="quotaList" class="sub-txt">读取中...</div>
       </div>
 
       <div class="card">
         <h3><span>全局 Token 与美元</span> <span id="scannedConvs" class="muted"></span></h3>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+          <span id="usageBaselineHint" class="sub-txt" style="margin:0;"></span>
+          <div style="display:flex;gap:6px;">
+            <button id="btnSetBaseline" type="button" class="btn" style="padding:2px 8px;font-size:11px;">重置基准</button>
+            <button id="btnClearBaseline" type="button" class="btn" style="padding:2px 8px;font-size:11px;display:none;">恢复全量</button>
+          </div>
+        </div>
         <div class="stats-grid">
           <div class="stat-box"><div class="stat-label">今日用量</div><div id="tokToday" class="stat-val">0</div><div id="usdToday" class="sub-txt">$0.00</div></div>
           <div class="stat-box"><div class="stat-label">近 7 天</div><div id="tokWeek" class="stat-val">0</div><div id="usdWeek" class="sub-txt">$0.00</div></div>

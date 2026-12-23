@@ -707,9 +707,10 @@ export function parseQuotaGroups(data) {
   });
 }
 
-export function createTelemetryEngine({ conversationDirs = getConversationDirs() } = {}) {
+export function createTelemetryEngine({ conversationDirs = getConversationDirs(), fetchFn = loopbackFetch } = {}) {
   const fileCache = new Map();
   let quotaCache = { groups: [], fetchedAt: 0 };
+  let quotaMeta = { ok: false, stale: false, error: '', fetchedAt: 0 };
 
   let convMetaCache = { map: new Map(), at: 0 };
   const readConversationMeta = (force = false) => {
@@ -1107,10 +1108,12 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
   };
 
   const getConversationMetrics = conversationId => {
-    const dbPath = resolveDb(conversationId, true);
+    const cid = String(conversationId || '').trim();
+    // 空 ID 或未落盘新对话禁止回退到最新旧会话
+    const dbPath = cid ? resolveDb(cid, false) : null;
     if (!dbPath) {
       return {
-        conversationId: conversationId || '',
+        conversationId: cid,
         requestCount: 0,
         modelName: '',
         usedContext: 0,
@@ -1136,7 +1139,7 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
 
   const getConversationAttribution = (conversationId, { allowLatest = false } = {}) => {
     const cid = String(conversationId || '').trim();
-    const dbPath = resolveDb(cid, allowLatest || !cid);
+    const dbPath = cid ? resolveDb(cid, allowLatest) : null;
     if (!dbPath) return null;
     const snap = inspectDbFile(dbPath);
     if (!snap) return null;
@@ -1324,8 +1327,11 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
     };
   };
 
-  const getUsageDashboard = () => {
+  const getUsageDashboard = ({ baselineAt = 0 } = {}) => {
     const now = Date.now();
+    const baselineMs = Number.isFinite(Number(baselineAt)) && Number(baselineAt) > 0
+      ? Math.floor(Number(baselineAt))
+      : 0;
     const todayKey = dateKeyLocal(now);
     const day7Cutoff = now - 7 * 86400_000;
     const day30Cutoff = now - 30 * 86400_000;
@@ -1447,6 +1453,7 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
     };
 
     let scannedConversations = 0;
+    let totalLocalConversations = 0;
     for (const dir of conversationDirs) {
       const appName = detectAppNameFromDir(dir);
       let entries;
@@ -1455,7 +1462,7 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
         if (!file.endsWith('.db')) continue;
         const snap = inspectDbFile(join(dir, file));
         if (!snap) continue;
-        scannedConversations++;
+        totalLocalConversations++;
         const meta = metaMap.get(snap.conversationId);
         const title = meta?.title || snap.conversationId.slice(0, 8);
         const workspace = meta?.workspace || '全局对话';
@@ -1468,8 +1475,12 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
         let convSaved = 0;
         let convReqs = 0;
         let convActiveSec = 0;
+        let convToolCalls = 0;
+        let convDshDispatches = 0;
+        let convDirectTools = 0;
 
         for (const req of snap.requests) {
+          if (baselineMs > 0 && (req.atMs || 0) < baselineMs) continue;
           const total = req.uncachedIn + req.cachedIn + req.totalOut;
           if (total <= 0) continue;
           const cost = estimateRequestCostUsd(req);
@@ -1528,6 +1539,10 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
         }
 
         for (const ev of snap.toolEvents || []) {
+          if (baselineMs > 0 && (ev.atMs || 0) < baselineMs) continue;
+          convToolCalls += 1;
+          if (ev.isDshRun) convDshDispatches += 1;
+          if (ev.category !== 'dshSubagent' && ev.category !== 'housekeeping') convDirectTools += 1;
           convActiveSec += ev.durationSec || 0;
           addToolToBucket(rawTotals.all, ev);
           const dk = dateKeyLocal(ev.atMs);
@@ -1536,24 +1551,27 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
           if (ev.atMs >= day30Cutoff) addToolToBucket(rawTotals.month, ev);
         }
 
-        // Attribute turns to active buckets
-        if (snap.userTurns > 0) {
+        const hasBaselineActivity = baselineMs === 0 || convReqs > 0 || convToolCalls > 0;
+        if (hasBaselineActivity) scannedConversations++;
+
+        // 仅在全量或整会话都在基准线之后时计入轮次，避免混入旧轮次
+        const includeTurns = baselineMs === 0
+          || (Array.isArray(snap.requests) && snap.requests.length > 0 && convReqs === snap.requests.length);
+        if (snap.userTurns > 0 && includeTurns) {
           rawTotals.all.turns += snap.userTurns;
           if (dateKeyLocal(snap.lastUpdatedMs) === todayKey) rawTotals.today.turns += snap.userTurns;
           if (snap.lastUpdatedMs >= day7Cutoff) rawTotals.week.turns += snap.userTurns;
           if (snap.lastUpdatedMs >= day30Cutoff) rawTotals.month.turns += snap.userTurns;
         }
 
-        if (convTokens > 0 || (snap.toolEvents?.length || 0) > 0) {
+        if (convTokens > 0 || convToolCalls > 0) {
           const ws = byWorkspace.get(workspace) || { name: workspace, sessions: 0, tokens: 0, costUsd: 0, toolCalls: 0 };
           ws.sessions += 1;
           ws.tokens += convTokens;
           ws.costUsd += convCost;
-          ws.toolCalls += snap.toolEvents?.length || 0;
+          ws.toolCalls += convToolCalls;
           byWorkspace.set(workspace, ws);
 
-          const convDshDispatches = (snap.toolEvents || []).filter(e => e.isDshRun).length;
-          const convDirectTools = (snap.toolEvents || []).filter(e => e.category !== 'dshSubagent' && e.category !== 'housekeeping').length;
           const convPromptIn = convUncached + convCached;
           allConversations.push({
             id: snap.conversationId,
@@ -1568,9 +1586,9 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
             costUsd: roundUsd(convCost),
             savedUsd: roundUsd(convSaved),
             requests: convReqs,
-            turns: snap.userTurns || 0,
+            turns: includeTurns ? (snap.userTurns || 0) : 0,
             steps: snap.totalSteps || meta?.stepCount || 0,
-            toolCalls: snap.toolEvents?.length || 0,
+            toolCalls: convToolCalls,
             directToolCalls: convDirectTools,
             dshDispatchCount: convDshDispatches,
             activeSec: roundSec(convActiveSec),
@@ -1604,6 +1622,8 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
 
     return {
       scannedConversations,
+      totalLocalConversations,
+      baselineAt: baselineMs,
       updatedAt: now,
       totals,
       achievement: computeAchievement(totals.all.tokens, totals.all.output),
@@ -1620,25 +1640,61 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
     };
   };
 
-  const fetchQuota = async () => {
+  const invalidateQuotaCache = ({ clearGroups = false } = {}) => {
+    quotaCache = {
+      groups: clearGroups ? [] : quotaCache.groups,
+      fetchedAt: 0,
+    };
+    quotaMeta = {
+      ...quotaMeta,
+      stale: clearGroups ? false : quotaCache.groups.length > 0,
+    };
+  };
+
+  const getQuotaMeta = () => ({ ...quotaMeta });
+
+  const fetchQuota = async ({ force = false } = {}) => {
     const now = Date.now();
-    if (now - quotaCache.fetchedAt < 30_000 && quotaCache.groups.length) return quotaCache.groups;
+    if (!force && now - quotaCache.fetchedAt < 30_000 && quotaCache.groups.length) return quotaCache.groups;
     const addr = process.env.ANTIGRAVITY_LS_ADDRESS;
     const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
-    if (!addr || !csrf) return quotaCache.groups;
+    if (!addr || !csrf) {
+      quotaMeta = {
+        ok: false,
+        stale: quotaCache.groups.length > 0,
+        error: 'missing_credentials',
+        fetchedAt: quotaCache.fetchedAt,
+      };
+      return quotaCache.groups;
+    }
     try {
-      const res = await loopbackFetch(`http://${addr}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary`, {
+      const res = await fetchFn(`http://${addr}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-codeium-csrf-token': csrf },
         body: '{}',
         signal: AbortSignal.timeout(3000),
       });
-      if (!res.ok) return quotaCache.groups;
+      if (!res.ok) {
+        quotaMeta = {
+          ok: false,
+          stale: quotaCache.groups.length > 0,
+          error: `http_${res.status}`,
+          fetchedAt: quotaCache.fetchedAt,
+        };
+        return quotaCache.groups;
+      }
       const data = await res.json();
       const groups = parseQuotaGroups(data);
       quotaCache = { groups, fetchedAt: now };
+      quotaMeta = { ok: true, stale: false, error: '', fetchedAt: now };
       return groups;
-    } catch {
+    } catch (err) {
+      quotaMeta = {
+        ok: false,
+        stale: quotaCache.groups.length > 0,
+        error: err?.name === 'TimeoutError' ? 'timeout' : 'network_error',
+        fetchedAt: quotaCache.fetchedAt,
+      };
       return quotaCache.groups;
     }
   };
@@ -1781,5 +1837,7 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
     getLatestConversationReply,
     getUsageDashboard,
     fetchQuota,
+    invalidateQuotaCache,
+    getQuotaMeta,
   };
 }

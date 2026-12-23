@@ -6033,6 +6033,8 @@ function pageInstallBeautifyRuntime(
     const isSolid = glassStyle === 'solid';
     const dash = telemetry?.dashboard;
     const quotas = Array.isArray(telemetry?.quotas) ? telemetry.quotas : [];
+    const quotaMeta = telemetry?.quotaMeta || null;
+    const baselineAt = Number(dash?.baselineAt) || 0;
     const themeKey = `${dark ? 'd' : 'l'}:${glassStyle}`;
     const nextSig = JSON.stringify([
       getUiLang(),
@@ -6040,8 +6042,9 @@ function pageInstallBeautifyRuntime(
       monitorHeatMode, monitorCol3Mode, monitorWorkspace, monitorSort,
       monitorLogModel, monitorLogSort, monitorLogLimit,
       dash?.updatedAt || 0, dash?.totals?.[monitorPeriod]?.tokens || 0,
+      baselineAt,
       Array.isArray(dash?.recentRequests) ? dash.recentRequests.length : 0,
-      quotas.length,
+      quotas.length, quotaMeta?.ok ?? null, quotaMeta?.stale ? 1 : 0, quotaMeta?.error || '', quotaMeta?.fetchedAt || 0,
       telemetry?.update?.status || '', telemetry?.update?.latestVersion || '',
     ]);
     if (!force && !firstMount && nextSig === monitorRenderSig) return;
@@ -6731,10 +6734,19 @@ function pageInstallBeautifyRuntime(
             }).join('') : `<div style="color:${textMuted};padding:20px 0;text-align:center;">该时段暂无模型调用记录</div>`}
             ${(() => {
               const qGroups = collectQuotaWindows(quotas);
-              if (!qGroups.length) return '';
+              const qErr = quotaMeta && quotaMeta.ok === false && quotaMeta.error;
+              if (!qGroups.length && !qErr) return '';
+              const qWarnText = qErr
+                ? (quotaMeta.stale
+                  ? (quotaMeta.error === 'missing_credentials' ? '未检测到客户端连接凭证，当前显示缓存配额' : '配额刷新失败，当前显示缓存')
+                  : (quotaMeta.error === 'missing_credentials' ? '未获取到实时配额，请重启客户端或检查连接' : '配额刷新失败，请稍后重试'))
+                : '';
               return `<div class="quota-strip">
-                <div style="font-size:11.5px;font-weight:700;color:${textMain};margin-bottom:8px;">实时配额与重置时间</div>
-                <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
+                  <div style="font-size:11.5px;font-weight:700;color:${textMain};">实时配额与重置时间</div>
+                  ${qWarnText ? `<span style="font-size:10px;color:${dark ? '#fbbf24' : '#b45309'};">${escHtml(qWarnText)}</span>` : ''}
+                </div>
+                ${qGroups.length ? `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;">
                   ${qGroups.slice(0, 2).map(g => `<div style="padding:8px 10px;border-radius:11px;background:${subCardBg};border:1px solid ${dark ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.07)'};">
                     <div style="font-size:11.5px;font-weight:700;color:${textMain};margin-bottom:6px;">${escHtml(g.name)}</div>
                     ${g.windows.map(w => {
@@ -6749,7 +6761,7 @@ function pageInstallBeautifyRuntime(
                       </div>`;
                     }).join('')}
                   </div>`).join('')}
-                </div>
+                </div>` : ''}
               </div>`;
             })()}
           </div>
@@ -6934,7 +6946,9 @@ function pageInstallBeautifyRuntime(
           <div class="logo-box">✦</div>
           <div>
             <div class="title-h"><h1>Token 与美元监控台</h1></div>
-            <div class="subtitle">${dash?.scannedConversations || 0} 个本地会话 · ${periodLabel}</div>
+            <div class="subtitle">${baselineAt > 0
+              ? `${dash?.scannedConversations || 0} / ${dash?.totalLocalConversations ?? (dash?.scannedConversations || 0)} 个本地会话 · ${periodLabel} · 基准 ${(() => { const d = new Date(baselineAt); const p = n => String(n).padStart(2, '0'); return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; })()} 起`
+              : `${dash?.scannedConversations || 0} 个本地会话 · ${periodLabel}`}</div>
           </div>
         </div>
         <div class="nav-tabs" id="monTabs">
@@ -6953,6 +6967,8 @@ function pageInstallBeautifyRuntime(
           ${telemetry?.update?.hasUpdate
             ? `<button type="button" class="act-btn" id="monUpdate" style="border-color:rgba(52,211,153,0.55);color:${dark ? '#6ee7b7' : '#047857'};" title="发现新版本 v${escHtml(telemetry.update.latestVersion)}，点击一键下载更新">${telemetry.update.status === 'updating' ? '⏳ 更新中...' : `⬆ 更新 v${escHtml(telemetry.update.latestVersion)}`}</button>`
             : `<button type="button" class="act-btn" id="monUpdate" title="从 GitHub Releases 检查插件最新版本">${telemetry?.update?.status === 'checking' ? '⏳ 检查中...' : telemetry?.update?.status === 'up-to-date' ? `✓ v${escHtml(telemetry.update.currentVersion || '')} 最新` : '🔄 检查更新'}</button>`}
+          ${baselineAt > 0 ? `<button type="button" class="act-btn" id="monResetBaseline" title="清除时间基准，恢复统计全部本地会话">恢复全量</button>` : ''}
+          <button type="button" class="act-btn" id="monSetBaseline" title="切换账号后从此刻开始单独统计增量 Token 与费用">重置基准</button>
           <button type="button" class="act-btn" id="monRefresh">↻ 刷新</button>
           <button type="button" class="act-btn" id="monClose">✕ 返回对话</button>
         </div>
@@ -6986,9 +7002,17 @@ function pageInstallBeautifyRuntime(
         invokeSidecar({ action: 'checkUpdate' });
       }
     });
+    container.querySelector('#monSetBaseline')?.addEventListener('click', () => {
+      invokeSidecar({ action: 'setUsageBaseline', baselineAt: 'now' });
+      showToast('已重置统计基准，从此刻开始统计');
+    });
+    container.querySelector('#monResetBaseline')?.addEventListener('click', () => {
+      invokeSidecar({ action: 'setUsageBaseline', baselineAt: 0 });
+      showToast('已恢复全量统计');
+    });
     container.querySelector('#monRefresh').onclick = () => {
       invokeSidecar({ action: 'refreshDashboard' });
-      showToast('已刷新用量统计');
+      showToast('已刷新用量与配额');
     };
     container.querySelector('#monClose').onclick = closeMonitorOverlay;
 

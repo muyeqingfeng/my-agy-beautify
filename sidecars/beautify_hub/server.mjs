@@ -110,6 +110,7 @@ const telemetryEngine = createTelemetryEngine({ conversationDirs: getConversatio
 let lastStatus = { cdpState: 'unknown', pageCount: 0, attachedCount: 0 };
 let cachedUsage = null;
 let cachedUsageAt = 0;
+let cachedUsageBaselineAt = 0;
 let cachedConflicts = null;
 let cachedConflictsAt = 0;
 let lastPluginsDiskSig = '';
@@ -996,13 +997,17 @@ function bumpAckRev(payload) {
 
 function readUsageCached(force = false) {
   const now = Date.now();
-  if (!force && cachedUsage && now - cachedUsageAt < 15_000) return cachedUsage;
-  cachedUsage = telemetryEngine.getUsageDashboard();
+  const baselineAt = Number(settingsStore.read().usageBaselineAt) || 0;
+  if (!force && cachedUsage && cachedUsageBaselineAt === baselineAt && now - cachedUsageAt < 15_000) {
+    return cachedUsage;
+  }
+  cachedUsage = telemetryEngine.getUsageDashboard({ baselineAt });
+  cachedUsageBaselineAt = baselineAt;
   cachedUsageAt = now;
   return cachedUsage;
 }
 
-function buildConvMonitor(convId, { allowLatest = true, dshSnap = null } = {}) {
+function buildConvMonitor(convId, { allowLatest = false, dshSnap = null } = {}) {
   const cid = String(convId || '').trim();
   const mainAttr = telemetryEngine.getConversationAttribution(cid, { allowLatest });
   const effCid = mainAttr?.conversationId || cid;
@@ -1769,6 +1774,21 @@ function handleInvoke(payload = {}) {
     return { ok: true, silent: true };
   }
   if (action === 'refreshDashboard') {
+    telemetryEngine.invalidateQuotaCache();
+    readUsageCached(true);
+    void injectorRef?.tick();
+    // 异步强制绕过 30s 配额缓存，返回后立即推送给页面与监控台
+    void telemetryEngine.fetchQuota({ force: true }).catch(() => []).finally(() => {
+      void injectorRef?.tick();
+    });
+    return { ok: true, silent: true };
+  }
+  if (action === 'setUsageBaseline') {
+    bumpAckRev(payload);
+    const nextBaseline = payload.baselineAt === 'now'
+      ? Date.now()
+      : (Number.isFinite(Number(payload.baselineAt)) && Number(payload.baselineAt) > 0 ? Math.floor(Number(payload.baselineAt)) : 0);
+    settingsStore.update({ usageBaselineAt: nextBaseline });
     readUsageCached(true);
     void injectorRef?.tick();
     return { ok: true, silent: true };
@@ -1778,6 +1798,7 @@ function handleInvoke(payload = {}) {
     const patch = payload.patch && typeof payload.patch === 'object' ? { ...payload.patch } : {};
     if (!('activePreset' in patch) && Object.keys(patch).some(k => APPEARANCE_PRESET_KEYS.has(k))) patch.activePreset = 'custom';
     const next = settingsStore.update(patch);
+    if ('usageBaselineAt' in patch) readUsageCached(true);
     extSubagent.syncFromSettings(next);
     invalidateConflictsCache();
     void injectorRef?.tick();
@@ -1872,12 +1893,13 @@ if (isMain) {
       return {
         context: telemetryEngine.getConversationMetrics(cleanCid),
         quotas: await telemetryEngine.fetchQuota(),
+        quotaMeta: telemetryEngine.getQuotaMeta(),
         dashboard: readUsageCached(false),
         update: updater.getState(),
         proxy: await proxyBridge.getStatus({ force: false }),
         conflicts: readConflictsCached(false),
         extSubagent: extSnap,
-        taskMonitor: buildConvMonitor(cleanCid, { allowLatest: true, dshSnap: extSnap }),
+        taskMonitor: buildConvMonitor(cleanCid, { allowLatest: false, dshSnap: extSnap }),
       };
     },
     onInvoke: handleInvoke,
@@ -1943,13 +1965,14 @@ if (isMain) {
         modules: MODULES_CATALOG,
         moduleProfiles: MODULE_PROFILES,
         context: telemetryEngine.getConversationMetrics(convId),
-        quotas: await telemetryEngine.fetchQuota(),
-        usage: data?.includeUsage ? readUsageCached(false) : cachedUsage,
+        quotas: await telemetryEngine.fetchQuota({ force: Boolean(data?.forceQuota) }),
+        quotaMeta: telemetryEngine.getQuotaMeta(),
+        usage: data?.includeUsage ? readUsageCached(Boolean(data?.forceUsage)) : cachedUsage,
         update: updater.getState(),
         proxy: await proxyBridge.getStatus({ force: Boolean(data?.forceProxy) }),
         conflicts: readConflictsCached(Boolean(data?.forceConflicts || diskChanged)),
         extSubagent: extSnap,
-        taskMonitor: buildConvMonitor(convId, { allowLatest: true, dshSnap: extSnap }),
+        taskMonitor: buildConvMonitor(convId, { allowLatest: false, dshSnap: extSnap }),
         imBridge: imBridge.getSnapshot(),
       };
     }, 'POST');
@@ -2465,12 +2488,26 @@ if (isMain) {
         }
       }
       const next = settingsStore.update(patch);
+      if ('usageBaselineAt' in patch) readUsageCached(true);
       extSubagent.syncFromSettings(next);
       imBridge.syncFromSettings(next);
       invalidateConflictsCache();
       sidecarRev++;
       void injector.tick();
       return { ok: true, settings: next };
+    }, 'POST');
+
+    app.api('/api/usage/refresh', async () => {
+      telemetryEngine.invalidateQuotaCache();
+      const quotas = await telemetryEngine.fetchQuota({ force: true });
+      const usage = readUsageCached(true);
+      void injector.tick();
+      return {
+        ok: true,
+        quotas,
+        quotaMeta: telemetryEngine.getQuotaMeta(),
+        usage,
+      };
     }, 'POST');
 
     app.api('/api/compact', async () => {
@@ -2482,12 +2519,26 @@ if (isMain) {
       const patch = getPresetPatch(data?.presetId);
       if (!patch) return { ok: false, error: '未找到预设方案' };
       const next = settingsStore.update(patch);
+      if ('usageBaselineAt' in patch) readUsageCached(true);
       extSubagent.syncFromSettings(next);
       imBridge.syncFromSettings(next);
       invalidateConflictsCache();
       sidecarRev++;
       void injector.tick();
       return { ok: true, settings: next };
+    }, 'POST');
+
+    app.api('/api/usage/refresh', async () => {
+      telemetryEngine.invalidateQuotaCache();
+      const quotas = await telemetryEngine.fetchQuota({ force: true });
+      const usage = readUsageCached(true);
+      void injector.tick();
+      return {
+        ok: true,
+        quotas,
+        quotaMeta: telemetryEngine.getQuotaMeta(),
+        usage,
+      };
     }, 'POST');
 
     app.api('/api/wallpaper/upload', data => {
