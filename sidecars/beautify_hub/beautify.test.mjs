@@ -5260,3 +5260,219 @@ test('Smart-Matrix: session start, overrides, signature transitions and legacy c
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('Issue #29 regression: empty or unknown conversationId never falls back to latest old DB', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const root = mkdtempSync(join(tmpdir(), 'agy-issue29-'));
+  const convDir = join(root, 'conversations');
+  mkdirSync(convDir, { recursive: true });
+
+  const encVarint = n => {
+    const out = [];
+    let v = BigInt(n);
+    while (v >= 0x80n) { out.push(Number((v & 0x7fn) | 0x80n)); v >>= 7n; }
+    out.push(Number(v));
+    return Buffer.from(out);
+  };
+  const pbVarint = (field, n) => Buffer.concat([encVarint((field << 3) | 0), encVarint(n)]);
+  const pbBytes = (field, buf) => {
+    const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf, 'utf8');
+    return Buffer.concat([encVarint((field << 3) | 2), encVarint(b.length), b]);
+  };
+  const writeSampleDb = (id, uncachedIn, replyTokens) => {
+    const db = new DatabaseSync(join(convDir, `${id}.db`));
+    db.exec(`
+      CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, status integer NOT NULL DEFAULT 0, metadata blob, step_payload blob);
+      CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
+    `);
+    const usage = Buffer.concat([
+      pbVarint(2, uncachedIn),
+      pbVarint(3, replyTokens),
+      pbVarint(5, 2000),
+      pbVarint(10, replyTokens),
+    ]);
+    const m9 = pbBytes(10, pbVarint(4, 200_000));
+    const m1 = Buffer.concat([pbBytes(4, usage), pbBytes(9, m9), pbBytes(21, 'Gemini 4 Neon (XHigh)')]);
+    db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (1, ?)').run(Buffer.concat([pbBytes(1, m1), pbVarint(2, 1)]));
+    db.close();
+  };
+
+  try {
+    writeSampleDb('conv-old-a', 40_000, 1200);
+    writeSampleDb('conv-new-b', 120_000, 2400);
+
+    const engine = createTelemetryEngine({ conversationDirs: [convDir] });
+    for (const emptyId of ['', '   ', null, undefined]) {
+      const m = engine.getConversationMetrics(emptyId);
+      assert.equal(m.conversationId, '');
+      assert.equal(m.requestCount, 0);
+      assert.equal(m.usedContext, 0);
+      assert.equal(m.contextPct, 0);
+      assert.equal(m.speedTokPerSec, null);
+      assert.equal(engine.getConversationAttribution(emptyId, { allowLatest: true }), null);
+    }
+
+    const missing = engine.getConversationMetrics('conv-not-persisted-yet');
+    assert.equal(missing.conversationId, 'conv-not-persisted-yet');
+    assert.equal(missing.usedContext, 0);
+    assert.equal(missing.contextPct, 0);
+
+    const valid = engine.getConversationMetrics('conv-old-a');
+    assert.equal(valid.conversationId, 'conv-old-a');
+    assert.ok(valid.usedContext > 0);
+    assert.ok(valid.contextPct > 0);
+    assert.equal(engine.getConversationAttribution('conv-old-a')?.conversationId, 'conv-old-a');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Issue #28 regression: quota force-refresh, error metadata, and usageBaselineAt filtering', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const root = mkdtempSync(join(tmpdir(), 'agy-issue28-'));
+  const convDir = join(root, 'conversations');
+  mkdirSync(convDir, { recursive: true });
+  const prevAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const prevCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+
+  const encVarint = n => {
+    const out = [];
+    let v = BigInt(n);
+    while (v >= 0x80n) { out.push(Number((v & 0x7fn) | 0x80n)); v >>= 7n; }
+    out.push(Number(v));
+    return Buffer.from(out);
+  };
+  const pbVarint = (field, n) => Buffer.concat([encVarint((field << 3) | 0), encVarint(n)]);
+  const pbBytes = (field, buf) => {
+    const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf, 'utf8');
+    return Buffer.concat([encVarint((field << 3) | 2), encVarint(b.length), b]);
+  };
+  const pbTs = sec => Buffer.concat([pbVarint(1, sec), pbVarint(2, 0)]);
+  const writeTimedDb = (id, stepSec, uncachedIn, replyTokens) => {
+    const db = new DatabaseSync(join(convDir, `${id}.db`));
+    db.exec(`
+      CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, status integer NOT NULL DEFAULT 0, metadata blob, step_payload blob);
+      CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
+    `);
+    const meta = pbBytes(10, pbTs(stepSec));
+    db.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (1, 15, 3, ?, ?)').run(meta, Buffer.alloc(0));
+    const usage = Buffer.concat([pbVarint(2, uncachedIn), pbVarint(3, replyTokens), pbVarint(5, 0), pbVarint(10, replyTokens)]);
+    const m1 = Buffer.concat([pbBytes(4, usage), pbBytes(21, 'Gemini 4 Neon (XHigh)')]);
+    const row = Buffer.concat([pbBytes(1, m1), pbBytes(3, pbVarint(1, 1)), pbVarint(2, 1)]);
+    db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (1, ?)').run(row);
+    db.close();
+  };
+
+  try {
+    let calls = 0;
+    let mode = 'ok1';
+    const fakeFetch = async () => {
+      calls += 1;
+      if (mode === 'http503') return { ok: false, status: 503, json: async () => ({}) };
+      if (mode === 'throw') throw new Error('boom');
+      const frac = mode === 'ok1' ? 0.8 : 0.35;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          response: {
+            groups: [
+              { displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: frac, resetTime: '2026-12-30T00:00:00Z' }] },
+            ],
+          },
+        }),
+      };
+    };
+
+    const engine = createTelemetryEngine({ conversationDirs: [convDir], fetchFn: fakeFetch });
+
+    // 1. 缺凭证显式标记 missing_credentials
+    delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+    const noCred = await engine.fetchQuota({ force: true });
+    assert.deepEqual(noCred, []);
+    assert.equal(engine.getQuotaMeta().ok, false);
+    assert.equal(engine.getQuotaMeta().stale, false);
+    assert.equal(engine.getQuotaMeta().error, 'missing_credentials');
+
+    // 2. 正常缓存命中与 force / invalidate 绕过缓存
+    process.env.ANTIGRAVITY_LS_ADDRESS = '127.0.0.1:12345';
+    process.env.ANTIGRAVITY_CSRF_TOKEN = 'test-token';
+    const q1 = await engine.fetchQuota();
+    assert.equal(calls, 1);
+    assert.equal(q1[0].windows[0].remainingFraction, 0.8);
+    assert.equal(engine.getQuotaMeta().ok, true);
+    assert.equal(engine.getQuotaMeta().stale, false);
+
+    mode = 'ok2';
+    const qCached = await engine.fetchQuota();
+    assert.equal(calls, 1);
+    assert.equal(qCached[0].windows[0].remainingFraction, 0.8);
+
+    const qForced = await engine.fetchQuota({ force: true });
+    assert.equal(calls, 2);
+    assert.equal(qForced[0].windows[0].remainingFraction, 0.35);
+
+    mode = 'ok1';
+    engine.invalidateQuotaCache();
+    assert.equal(engine.getQuotaMeta().stale, true);
+    const qAfterInv = await engine.fetchQuota();
+    assert.equal(calls, 3);
+    assert.equal(qAfterInv[0].windows[0].remainingFraction, 0.8);
+    assert.equal(engine.getQuotaMeta().stale, false);
+
+    // 3. HTTP 失败保留旧缓存但显式标出 stale 与错误码
+    mode = 'http503';
+    const qStale = await engine.fetchQuota({ force: true });
+    assert.equal(calls, 4);
+    assert.equal(qStale[0].windows[0].remainingFraction, 0.8);
+    assert.equal(engine.getQuotaMeta().ok, false);
+    assert.equal(engine.getQuotaMeta().stale, true);
+    assert.equal(engine.getQuotaMeta().error, 'http_503');
+
+    // 4. 清空缓存后网络异常显式返回空数组与 network_error
+    mode = 'throw';
+    engine.invalidateQuotaCache({ clearGroups: true });
+    const qErr = await engine.fetchQuota({ force: true });
+    assert.deepEqual(qErr, []);
+    assert.equal(engine.getQuotaMeta().ok, false);
+    assert.equal(engine.getQuotaMeta().stale, false);
+    assert.equal(engine.getQuotaMeta().error, 'network_error');
+
+    // 5. usageBaselineAt 过滤旧会话与 settingsStore 持久化校验
+    const oldSec = Math.floor(Date.now() / 1000) - 7200;
+    const newSec = Math.floor(Date.now() / 1000) - 60;
+    const cutoffMs = (Math.floor(Date.now() / 1000) - 1800) * 1000;
+    writeTimedDb('conv-acct-a', oldSec, 50_000, 1000);
+    writeTimedDb('conv-acct-b', newSec, 20_000, 500);
+    const { utimesSync } = await import('node:fs');
+    utimesSync(join(convDir, 'conv-acct-a.db'), oldSec, oldSec);
+    utimesSync(join(convDir, 'conv-acct-b.db'), newSec, newSec);
+
+    const fullDash = engine.getUsageDashboard();
+    assert.equal(fullDash.totalLocalConversations, 2);
+    assert.equal(fullDash.scannedConversations, 2);
+    assert.equal(fullDash.baselineAt, 0);
+
+    const filteredDash = engine.getUsageDashboard({ baselineAt: cutoffMs });
+    assert.equal(filteredDash.totalLocalConversations, 2);
+    assert.equal(filteredDash.scannedConversations, 1);
+    assert.equal(filteredDash.baselineAt, cutoffMs);
+    assert.equal(filteredDash.conversations.length, 1);
+    assert.equal(filteredDash.conversations[0].id, 'conv-acct-b');
+    assert.ok(filteredDash.totals.all.tokens < fullDash.totals.all.tokens);
+
+    const settingsStore = createSettingsStore(join(root, 'settings.json'));
+    assert.equal(settingsStore.read().usageBaselineAt, 0);
+    settingsStore.update({ usageBaselineAt: -100 });
+    assert.equal(settingsStore.read().usageBaselineAt, 0);
+    settingsStore.update({ usageBaselineAt: cutoffMs });
+    assert.equal(settingsStore.read().usageBaselineAt, cutoffMs);
+  } finally {
+    if (prevAddr === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevAddr;
+    if (prevCsrf === undefined) delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+    else process.env.ANTIGRAVITY_CSRF_TOKEN = prevCsrf;
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -242,6 +242,7 @@ export const DEFAULT_SETTINGS = {
   showSidebarMonitor: true,
   showSidebarDock: true,
   sidebarDockCollapsed: false,
+  usageBaselineAt: 0, // 0 表示统计全部本地会话；>0 为切换账号后的起始毫秒时间戳
   contextCompactEnabled: true,
   autoCompactEnabled: false,
   autoCompactThreshold: 80, // 40..95 (%)
@@ -1026,6 +1027,9 @@ export function sanitizeSettings(raw) {
     showSidebarMonitor: bool('showSidebarMonitor', DEFAULT_SETTINGS.showSidebarMonitor),
     showSidebarDock: bool('showSidebarDock', DEFAULT_SETTINGS.showSidebarDock),
     sidebarDockCollapsed: bool('sidebarDockCollapsed', DEFAULT_SETTINGS.sidebarDockCollapsed),
+    usageBaselineAt: Number.isFinite(Number(obj.usageBaselineAt)) && Number(obj.usageBaselineAt) > 0
+      ? Math.floor(Number(obj.usageBaselineAt))
+      : 0,
     contextCompactEnabled: bool('contextCompactEnabled', DEFAULT_SETTINGS.contextCompactEnabled),
     autoCompactEnabled: bool('autoCompactEnabled', DEFAULT_SETTINGS.autoCompactEnabled),
     autoCompactThreshold: Math.round(clamp(obj.autoCompactThreshold, 40, 95, DEFAULT_SETTINGS.autoCompactThreshold)),

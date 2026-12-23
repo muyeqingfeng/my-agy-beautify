@@ -396,6 +396,8 @@ function renderDashboard(data) {
   };
   const qBox = document.getElementById('quotaList');
   const quotas = Array.isArray(data.quotas) ? data.quotas : [];
+  const qMeta = data.quotaMeta || null;
+  const qErr = qMeta && qMeta.ok === false && qMeta.error;
   const validGroups = quotas
     .map(q => {
       const wins = (Array.isArray(q.windows) && q.windows.length ? q.windows : (typeof q.remainingFraction === 'number' ? [{ label: '配额', remainingFraction: q.remainingFraction, resetTime: q.resetTime || '' }] : []))
@@ -404,9 +406,19 @@ function renderDashboard(data) {
     })
     .filter(Boolean);
   if (!validGroups.length) {
-    qBox.textContent = '暂未获取到配额池数据';
+    qBox.textContent = qErr
+      ? (qMeta.error === 'missing_credentials' ? '未获取到实时配额，请重启客户端或检查连接' : '配额刷新失败，请稍后重试')
+      : '暂未获取到配额池数据';
   } else {
     qBox.innerHTML = '';
+    if (qErr && qMeta.stale) {
+      const warn = document.createElement('div');
+      warn.style.cssText = 'font-size:11px;color:#d97706;margin-bottom:4px;';
+      warn.textContent = qMeta.error === 'missing_credentials'
+        ? '未检测到客户端连接凭证，当前显示缓存配额'
+        : '配额刷新失败，当前显示缓存';
+      qBox.appendChild(warn);
+    }
     for (const q of validGroups) {
       const box = document.createElement('div');
       box.style.cssText = 'margin-top:7px;padding:8px 10px;border-radius:10px;background:var(--agy-card-alt);border:1px solid var(--agy-border);';
@@ -438,7 +450,23 @@ function renderDashboard(data) {
   };
   const u = data.usage;
   if (u) {
-    document.getElementById('scannedConvs').textContent = u.scannedConversations + ' 个本地会话';
+    const bAt = Number(u.baselineAt) || 0;
+    const scannedTxt = bAt > 0
+      ? (u.scannedConversations + ' / ' + (u.totalLocalConversations ?? u.scannedConversations) + ' 个本地会话')
+      : (u.scannedConversations + ' 个本地会话');
+    document.getElementById('scannedConvs').textContent = scannedTxt;
+    const hintEl = document.getElementById('usageBaselineHint');
+    const clearBtn = document.getElementById('btnClearBaseline');
+    if (hintEl) {
+      if (bAt > 0) {
+        const bd = new Date(bAt);
+        const pad = n => String(n).padStart(2, '0');
+        hintEl.textContent = '基准：' + pad(bd.getMonth() + 1) + '-' + pad(bd.getDate()) + ' ' + pad(bd.getHours()) + ':' + pad(bd.getMinutes()) + ' 起';
+      } else {
+        hintEl.textContent = '统计全部本地会话';
+      }
+    }
+    if (clearBtn) clearBtn.style.display = bAt > 0 ? '' : 'none';
     document.getElementById('tokToday').textContent = fmtTok(u.totals.today.tokens);
     document.getElementById('tokWeek').textContent = fmtTok(u.totals.week.tokens);
     document.getElementById('tokMonth').textContent = fmtTok(u.totals.month.tokens);
@@ -2331,6 +2359,32 @@ document.getElementById('btnImportPath').onclick = async () => {
 
 document.getElementById('btnCompactNow')?.addEventListener('click', async () => {
   await post('/api/compact', {});
+});
+
+document.getElementById('btnQuotaRefresh')?.addEventListener('click', async ev => {
+  const btn = ev.currentTarget;
+  btn.disabled = true;
+  try {
+    const res = await post('/api/usage/refresh', {});
+    if (res?.ok && latestData) {
+      latestData.quotas = res.quotas;
+      latestData.quotaMeta = res.quotaMeta;
+      latestData.usage = res.usage;
+      renderDashboard(latestData);
+    }
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+document.getElementById('btnSetBaseline')?.addEventListener('click', async () => {
+  await post('/api/settings', { usageBaselineAt: Date.now() });
+  await refresh(true);
+});
+
+document.getElementById('btnClearBaseline')?.addEventListener('click', async () => {
+  await post('/api/settings', { usageBaselineAt: 0 });
+  await refresh(true);
 });
 
 // No-TUN Proxy Bridge controls
